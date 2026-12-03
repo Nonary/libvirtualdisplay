@@ -83,9 +83,10 @@ or impose a shutdown deadline.
 The managed configfs pool provisions exactly one primary plane per CRTC. It
 does not create cursor or overlay planes, forcing KWin to composite the cursor,
 desktop overlays, and application content into the exported framebuffer.
-Non-linear imported PRIME objects are passed through to userspace as the
-renderer GPU's original DMA-BUF; the export ioctl fails rather than silently
-copying a virtual-device shmem buffer.
+Managed outputs export imported PRIME objects as the render GPU's original
+DMA-BUF. Plane preparation attaches the producer fence and skips CPU mapping
+even when the imported buffer's modifier is explicitly linear. On a CRTC
+with a writeback connector, the driver maps linear frames for the CPU reader.
 
 Native 32-bit RGB dumb buffers use a 256-byte-aligned row pitch so AMD EGL
 can import their linear DMA-BUFs at widths such as 2190, 2448, 3120, and 3440.

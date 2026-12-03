@@ -20,6 +20,7 @@
 
 #include <gbm.h>
 #include <xf86drm.h>
+#include <xf86drmMode.h>
 
 
 namespace {
@@ -35,8 +36,9 @@ namespace {
   std::atomic<gbm_device_destroy_fn> real_gbm_device_destroy {nullptr};
   std::atomic<drm_get_devices2_fn> real_drm_get_devices2 {nullptr};
   std::atomic<drm_get_device2_fn> real_drm_get_device2 {nullptr};
+  std::atomic<decltype(&gbm_bo_create)> real_probe_bo_create {nullptr};
+  std::atomic<decltype(&gbm_bo_destroy)> real_probe_bo_destroy {nullptr};
   std::atomic<bool> gpu_attachment_logged {false};
-  std::atomic<bool> ambiguous_gpu_logged {false};
   // The secure-mode loader trusts this library in any set-user-ID program.
   // Only the actual KWin compositor may route a virtual device's GBM allocator.
   std::atomic<bool> hooks_enabled {false};
@@ -46,6 +48,7 @@ namespace {
     int render;
     int kms;
     gbm_device *hardware;
+    drmPciBusInfo identity;
   };
   std::unordered_map<gbm_device *, allocator_fds> owned_render_fds;
 
@@ -88,9 +91,9 @@ namespace {
       std::strcmp(device->businfo.faux->name, "vibeshine") == 0;
   }
 
-  bool is_nvidia_render_device(const drmDevicePtr device) {
+  bool is_pci_render_device(const drmDevicePtr device) {
     return device && device->bustype == DRM_BUS_PCI && device->businfo.pci &&
-      device->deviceinfo.pci && device->deviceinfo.pci->vendor_id == 0x10de &&
+      device->deviceinfo.pci &&
       (device->available_nodes & (1 << DRM_NODE_RENDER)) != 0 &&
       device->nodes && device->nodes[DRM_NODE_RENDER];
   }
@@ -123,85 +126,109 @@ namespace {
       std::tie(right.domain, right.bus, right.dev, right.func);
   }
 
-  drmDevicePtr select_render_device(drmDevicePtr devices[], const int count) {
-    const auto *configured_value = std::getenv(kRenderPciEnvironment.data());
-    const auto configured = configured_value && *configured_value ?
-      parse_pci_device(configured_value) : std::optional<drmPciBusInfo> {};
-    if (configured_value && *configured_value && !configured) {
-      if (!ambiguous_gpu_logged.exchange(true, std::memory_order_relaxed)) {
-        constexpr char message[] =
-          "[vibeshine-kwin-gpu] invalid VIBESHINE_KWIN_RENDER_PCI; refusing virtual GPU association\n";
-        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
-      }
-      return nullptr;
-    }
-    drmDevicePtr selected = nullptr;
-    int matches = 0;
-    for (int index = 0; index < count; ++index) {
-      auto *const candidate = devices[index];
-      if (!is_nvidia_render_device(candidate) ||
-          (configured && !pci_matches(*candidate->businfo.pci, *configured))) {
-        continue;
-      }
-      if (!selected || pci_precedes(*candidate->businfo.pci, *selected->businfo.pci)) {
-        selected = candidate;
-      }
-      ++matches;
-    }
-    if (matches == 1) {
-      return selected;
-    }
-    if (matches > 1 && !ambiguous_gpu_logged.exchange(true, std::memory_order_relaxed)) {
-      constexpr char message[] =
-        "[vibeshine-kwin-gpu] multiple NVIDIA render devices found; using lowest PCI address for virtual outputs unless VIBESHINE_KWIN_RENDER_PCI selects another\n";
-      (void)write(STDERR_FILENO, message, sizeof(message) - 1);
-    }
-    // GBM allocators are created before KWin chooses its primary renderer.
-    // A stable PCI default avoids software-only virtual outputs on headless
-    // multi-NVIDIA hosts without guessing from renderD* enumeration or changing
-    // the physical seat. An explicit override must still match exactly once.
-    return !configured && matches > 0 ? selected : nullptr;
+  bool is_nvidia(const drmDevicePtr device) {
+    return device->deviceinfo.pci->vendor_id == 0x10de;
   }
 
-  int open_render_device(drmPciBusInfo &identity) {
+  // A PCI device with a render node can be a compute accelerator. Only use a
+  // new renderer if its primary node is a real KMS device on the same PCI bus.
+  bool has_kms_primary(drmDevicePtr candidate, drm_get_device2_fn get_device) {
+    if (!(candidate->available_nodes & (1 << DRM_NODE_PRIMARY)) || !candidate->nodes[DRM_NODE_PRIMARY]) {
+      return false;
+    }
+    int primary = open(candidate->nodes[DRM_NODE_PRIMARY], O_RDONLY | O_CLOEXEC);
+    if (primary < 0) {
+      return false;
+    }
+    drmDevicePtr opened = nullptr;
+    bool kms = get_device(primary, 0, &opened) == 0 && is_pci_render_device(opened) &&
+      pci_matches(*opened->businfo.pci, *candidate->businfo.pci) && drmIsKMS(primary) == 1;
+    drmFreeDevice(&opened);
+    close(primary);
+    return kms;
+  }
+
+  bool scanout_allocation_supported(gbm_device *hardware) {
+    const auto create_bo = resolve_real_function(real_probe_bo_create, "gbm_bo_create");
+    const auto destroy_bo = resolve_real_function(real_probe_bo_destroy, "gbm_bo_destroy");
+    if (!create_bo || !destroy_bo) return false;
+    auto *bo = create_bo(hardware, 64, 64, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
+    if (!bo) return false;
+    destroy_bo(bo);
+    return true;
+  }
+
+  int open_render_device(drmPciBusInfo &identity, gbm_device *&hardware) {
     const auto enumerate = resolve_real_function(real_drm_get_devices2, "drmGetDevices2");
     const auto get_device = resolve_real_function(real_drm_get_device2, "drmGetDevice2");
-    if (!enumerate || !get_device) {
+    const auto create = resolve_real_function(real_gbm_create_device, "gbm_create_device");
+    const auto destroy = resolve_real_function(real_gbm_device_destroy, "gbm_device_destroy");
+    if (!enumerate || !get_device || !create || !destroy) return -1;
+    const char *value = std::getenv(kRenderPciEnvironment.data());
+    const auto configured = value && *value ? parse_pci_device(value) : std::optional<drmPciBusInfo>{};
+    if (value && *value && !configured) {
+      static std::atomic<bool> logged {false};
+      if (!logged.exchange(true, std::memory_order_relaxed)) {
+        constexpr char message[] = "[vibeshine-kwin-gpu] invalid VIBESHINE_KWIN_RENDER_PCI; preserving KMS allocation\n";
+        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+      }
       return -1;
+    }
+    std::optional<drmPciBusInfo> active;
+    {
+      std::lock_guard lock {render_fds_mutex};
+      if (!owned_render_fds.empty()) active = owned_render_fds.begin()->second.identity;
     }
     const int count = enumerate(0, nullptr, 0);
-    if (count <= 0) {
-      return -1;
+    if (count <= 0) return -1;
+    std::vector<drmDevicePtr> devices(count, nullptr);
+    const int actual = std::min(enumerate(0, devices.data(), count), count);
+    if (actual <= 0) return -1;
+    const bool modern = native_hooks_enabled.load(std::memory_order_acquire);
+    std::vector<drmDevicePtr> candidates;
+    for (int i = 0; i < actual; ++i) {
+      const auto d = devices[i];
+      if (is_pci_render_device(d) && (modern || is_nvidia(d)) &&
+          (!configured || pci_matches(*d->businfo.pci, *configured)) &&
+          (!active || pci_matches(*d->businfo.pci, *active))) candidates.push_back(d);
     }
-    std::vector<drmDevicePtr> devices(static_cast<std::size_t>(count), nullptr);
-    const int actual_count = std::min(enumerate(0, devices.data(), count), count);
-    if (actual_count <= 0) {
-      return -1;
+    if (configured && candidates.size() != 1) {
+      candidates.clear();
     }
-    std::string render_node;
-    if (const auto selected = select_render_device(devices.data(), actual_count)) {
-      identity = *selected->businfo.pci;
-      render_node = selected->nodes[DRM_NODE_RENDER];
+    // Retain the established auto choice on hybrid and passthrough hosts.
+    // Without that renderer, use a real display GPU which can allocate scanout.
+    std::sort(candidates.begin(), candidates.end(), [](drmDevicePtr a, drmDevicePtr b) {
+      if (is_nvidia(a) != is_nvidia(b)) return is_nvidia(a);
+      return pci_precedes(*a->businfo.pci, *b->businfo.pci);
+    });
+    if (!modern && candidates.size() > 1) {
+      candidates.resize(1);
     }
-    drmFreeDevices(devices.data(), actual_count);
-    if (render_node.empty()) {
-      return -1;
-    }
-    const int fd = open(render_node.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-      return -1;
-    }
-    // A hotplug can renumber renderD* between enumeration and open. Bind only
-    // the verified real render node for the selected PCI device.
-    drmDevicePtr opened = nullptr;
-    const bool matches = drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER &&
-      get_device(fd, 0, &opened) == 0 && is_nvidia_render_device(opened) &&
-      pci_matches(*opened->businfo.pci, identity);
-    drmFreeDevice(&opened);
-    if (!matches) {
+    int fd = -1;
+    for (const auto candidate : candidates) {
+      if (!is_nvidia(candidate) && !has_kms_primary(candidate, get_device)) continue;
+      fd = open(candidate->nodes[DRM_NODE_RENDER], O_RDWR | O_CLOEXEC);
+      if (fd < 0) continue;
+      // Node numbers can change between enumeration and open.
+      drmDevicePtr opened = nullptr;
+      const bool matches = drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER &&
+        get_device(fd, 0, &opened) == 0 && is_pci_render_device(opened) &&
+        pci_matches(*opened->businfo.pci, *candidate->businfo.pci) &&
+        opened->deviceinfo.pci->vendor_id == candidate->deviceinfo.pci->vendor_id &&
+        opened->deviceinfo.pci->device_id == candidate->deviceinfo.pci->device_id;
+      drmFreeDevice(&opened);
+      hardware = matches ? create(fd) : nullptr;
+      if (hardware && (is_nvidia(candidate) || scanout_allocation_supported(hardware))) {
+        identity = *candidate->businfo.pci;
+        break;
+      }
+      if (hardware) destroy(hardware);
+      hardware = nullptr;
       close(fd);
-      return -1;
+      fd = -1;
+      if (!modern) break;
     }
+    drmFreeDevices(devices.data(), actual);
     return fd;
   }
 
@@ -211,7 +238,7 @@ namespace {
     }
     char message[224] {};
     const auto length = std::snprintf(message, sizeof(message),
-      "[vibeshine-kwin-gpu] virtual GBM uses NVIDIA render node %04x:%02x:%02x.%u; seat DRM devices unchanged\n",
+      "[vibeshine-kwin-gpu] virtual GBM uses PCI render node %04x:%02x:%02x.%u; seat DRM devices unchanged\n",
       identity.domain, identity.bus, identity.dev, identity.func);
     if (length > 0) {
       (void)write(STDERR_FILENO, message,
@@ -234,7 +261,7 @@ namespace {
    *
    * Modern KWin associates the renderer independently of the KMS device.
    * Its software scanout allocations retain the actual virtual GBM device.
-   * Hardware BO allocation goes to NVIDIA through the public GBM entry points.
+   * Hardware BO allocation goes to the selected render device through the public GBM entry points.
    *
    * @param lookup Dynamic symbol lookup, injectable for routing tests.
    */
@@ -245,11 +272,16 @@ namespace {
     const bool native_allocator = lookup(RTLD_DEFAULT,
       "_ZN4KWin26GbmGraphicsBufferAllocatorC1EPNS_9DrmDeviceE") != nullptr;
     bool native_supported = false;
-#ifdef VIBESHINE_KWIN_NATIVE_ALLOCATOR
+#if defined(VIBESHINE_KWIN_VERIFIED_RENDER_HOOK)
+    // The package checked the installed renderer declaration before enabling
+    // this library. The GBM hooks never call the allocator's C++ constructor.
+    native_supported = !legacy_allocator && native_abi_compatible;
+#elif defined(VIBESHINE_KWIN_NATIVE_ALLOCATOR)
     native_supported = native_allocator && !legacy_allocator && native_abi_compatible;
 #endif
+    const bool legacy_supported = legacy_allocator && !native_allocator && !native_abi_compatible;
     native_hooks_enabled.store(native_supported, std::memory_order_release);
-    hooks_enabled.store((legacy_allocator && !native_allocator) || native_supported, std::memory_order_release);
+    hooks_enabled.store(legacy_supported || native_supported, std::memory_order_release);
     // Always clear the preload, including when the native KMS allocator wins.
     (void)unsetenv("LD_PRELOAD");
     (void)unsetenv(kPreloadActiveEnvironment.data());
@@ -291,19 +323,15 @@ extern "C" gbm_device *gbm_create_device(const int fd) {
     return pass_through();
   }
   drmPciBusInfo identity {};
-  const int render_fd = open_render_device(identity);
+  gbm_device *hardware = nullptr;
+  const int render_fd = open_render_device(identity, hardware);
   if (render_fd < 0) {
     return pass_through();
   }
   const int kms_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (kms_fd < 0) {
+    gbm_device_destroy(hardware);
     close(render_fd);
-    return pass_through();
-  }
-  auto *const hardware = function(render_fd);
-  if (!hardware) {
-    close(render_fd);
-    close(kms_fd);
     return pass_through();
   }
   // Modern KWin uses the GBM device FD for dumb-buffer creation, mapping
@@ -315,9 +343,22 @@ extern "C" gbm_device *gbm_create_device(const int fd) {
     close(kms_fd);
     return pass_through();
   }
+  bool paired = false;
   {
     std::lock_guard lock {render_fds_mutex};
-    owned_render_fds.emplace(allocator, allocator_fds {render_fd, kms_fd, hardware});
+    if (owned_render_fds.empty() || pci_matches(owned_render_fds.begin()->second.identity, identity)) {
+      owned_render_fds.emplace(allocator, allocator_fds {render_fd, kms_fd, hardware, identity});
+      paired = true;
+    }
+  }
+  // A simultaneous hotplug can change enumeration between two creations.
+  // Never give live virtual allocators a mixture of physical render devices.
+  if (!paired) {
+    gbm_device_destroy(allocator);
+    if (hardware != allocator) gbm_device_destroy(hardware);
+    close(render_fd);
+    close(kms_fd);
+    return pass_through();
   }
   log_gpu_attachment(identity);
   return allocator;
@@ -404,19 +445,32 @@ extern "C" void *vibeshine_kwin_render_device(const void *manager, drmDevicePtr 
   }
   if (native_hooks_enabled.load(std::memory_order_acquire) && is_vibeshine_display(device)) {
     // KWin 6.8 chooses render devices independently of the scanout allocator.
-    // Ask its normal compatibility policy about the verified NVIDIA device,
+    // Ask its normal compatibility policy about the verified PCI render device,
     // only for our virtual output. Never rewrite either device's identity.
     drmPciBusInfo identity {};
-    const int fd = open_render_device(identity);
+    gbm_device *hardware = nullptr;
+    int fd = -1;
+    {
+      std::lock_guard lock {render_fds_mutex};
+      if (!owned_render_fds.empty()) {
+        const auto &allocator = owned_render_fds.begin()->second;
+        identity = allocator.identity;
+        fd = fcntl(allocator.render, F_DUPFD_CLOEXEC, 0);
+      }
+    }
+    // Prefer the exact live GBM allocation. Startup queries can precede the
+    // first managed allocator and use the same candidate policy in that case.
+    if (fd < 0) fd = open_render_device(identity, hardware);
     if (fd >= 0) {
       drmDevicePtr render = nullptr;
       const auto get_device = resolve_real_function(real_drm_get_device2, "drmGetDevice2");
       void *selected = nullptr;
-      if (get_device && get_device(fd, 0, &render) == 0 && is_nvidia_render_device(render) &&
+      if (get_device && get_device(fd, 0, &render) == 0 && is_pci_render_device(render) &&
           pci_matches(*render->businfo.pci, identity)) {
         selected = function(manager, render);
       }
       drmFreeDevice(&render);
+      if (hardware) gbm_device_destroy(hardware);
       close(fd);
       if (selected) {
         return selected;

@@ -15,37 +15,33 @@ NVIDIA PCI device to unrelated GBM/EGL consumers inside the compositor.
 KWin 6.8 separates render allocation from KMS scanout allocation. Its software
 scanout path calls `CREATE_DUMB` on `gbm_device_get_fd()`, which must remain the
 virtual KMS fd: Linux rejects this ioctl on an NVIDIA render node with `EACCES`.
-For a matching KWin 6.8 library, the bridge scopes software allocation back to
-an owned duplicate of the original virtual KMS fd. Dumb-buffer creation,
-mapping and destruction therefore use the KMS device; EGL and hardware
-allocation keep the NVIDIA render fd. This scope is thread-local and restored
-after nested or failed allocations. Physical seat allocators retain their fds.
+The modern bridge keeps a GBM device on a duplicate of the virtual KMS fd.
+KWin uses that fd for dumb-buffer creation, mapping and destruction.
+Hardware BO creation goes through the public GBM allocator on the selected PCI
+render device.
 
-KWin 6.8 also resolves each display's compatible render device independently
-of its GBM allocator. For the Vibeshine faux device alone, the bridge asks
-KWin's compatibility policy for the same verified NVIDIA render device. The
-physical seat and libdrm device identities are unchanged. If that renderer is
-unavailable, KWin's original compatibility policy remains the fallback. Merely
-testing direct GBM allocation does not cover this decision: validation must
-also exercise KWin's GPU manager and the selected output renderer.
+For the managed virtual output, the bridge asks KWin's existing compatibility
+policy for the same real PCI GPU. The physical seat and libdrm identities stay
+intact. A live virtual allocator fixes the renderer choice for subsequent
+compatibility queries. A failed association uses KWin's normal virtual-output
+policy.
 
-The native shim requires the installed public KWin 6.8 headers and Qt Core at
-build time. At runtime it checks the exact KWin library filename used at build
-time before reading `GraphicsBufferOptions`. A different library or unknown
-allocator ABI preserves native allocation until the bridge is rebuilt and
-validated. Updating KWin without rebuilding the bridge can therefore return
-virtual capture to software buffers. The bridge still removes the preload
-environment before compositor children start. Physical GPU allocators and DRM
-permissions are unchanged. A running compositor must
+The Arch package verifies the installed KWin renderer declaration and exported
+function before activating the bridge. KWin receives its own manager pointer
+and a public libdrm device pointer. The bridge keeps KWin's objects opaque.
+A running compositor must
 restart through the normal logout/reboot cycle to load an updated bridge;
 restarting the streaming service does not replace its already loaded library.
 
 KWin still chooses its primary GPU using its own renderer/output policy;
 accelerating the faux renderer can change that choice.
 
-Association is automatic. With multiple NVIDIA render devices, the lowest PCI
-address (domain, bus, device, function) is the stable default, independent of
-DRM enumeration and render-node numbering. To choose a different GPU, set its
+Automatic selection preserves the existing preference for NVIDIA render devices,
+ordered by PCI address. On the modern interface the bridge also tries other
+PCI render nodes in PCI order. Each new candidate must have a matching KMS
+primary node and allocate a private renderable scanout buffer. An older
+KWin using the legacy allocator retains its NVIDIA selection.
+To choose a different GPU, set its
 PCI identity explicitly for each intended KWin service:
 
 ```ini
@@ -70,7 +66,7 @@ GPU or VM display-device changes; the bridge rechecks PCI identity after open
 and refuses a different device. It does not read service-private machine state
 or mutate a running compositor's environment.
 
-Invalid or unmatched explicit selection, or no available NVIDIA renderer, leaves the virtual node's
+Invalid or unmatched explicit selection, or lack of a usable renderer, leaves the virtual node's
 original GBM path intact; physical outputs are unaffected. Such a fallback does
 not establish that private output publication or streaming will work. Likewise,
 a successful association log establishes only the allocator route: validate

@@ -43,7 +43,7 @@ def main() -> int:
         "DRM_BUS_FAUX",
         'std::strcmp(device->businfo.faux->name, "vibeshine")',
         "deviceinfo.pci->vendor_id == 0x10de",
-        "matches > 1",
+        "configured && candidates.size() != 1",
         "VIBESHINE_KWIN_RENDER_PCI",
         "vibeshine_kwin_gpu_interposer_abi",
         "return 8",
@@ -53,7 +53,7 @@ def main() -> int:
         "native_allocator_runtime_compatible",
         "gbm_bo_create_with_modifiers2",
         "hardware_allocator(device)",
-        "hooks_enabled.store((legacy_allocator && !native_allocator) || native_supported",
+        "hooks_enabled.store(legacy_supported || native_supported",
         "_ZN4KWin26GbmGraphicsBufferAllocatorC1EP10gbm_devicem",
         "_ZN4KWin26GbmGraphicsBufferAllocatorC1EPNS_9DrmDeviceE",
         'readlink("/proc/self/exe"',
@@ -69,8 +69,8 @@ def main() -> int:
     require_all(interposer, (
         "hooks_enabled.load(std::memory_order_acquire)",
         "drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER",
-        "pci_matches(*opened->businfo.pci, identity)",
-        "owned_render_fds.emplace(allocator, allocator_fds {render_fd, kms_fd, hardware})",
+        "pci_matches(*opened->businfo.pci, *candidate->businfo.pci)",
+        "owned_render_fds.emplace(allocator, allocator_fds {render_fd, kms_fd, hardware, identity})",
     ), interposer_path.name)
     require("drmIoctl" not in interposer, "physical-connector DRM ioctl suppression returned")
     require("HEADLESS_HDR" not in interposer, "physical headless-HDR policy returned")

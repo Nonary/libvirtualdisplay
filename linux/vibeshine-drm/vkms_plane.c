@@ -276,16 +276,24 @@ static int vkms_prepare_fb(struct drm_plane *plane,
 	vkms_state->presentation_content_update |= state->fence != NULL;
 
 	/*
-	 * A non-linear PRIME framebuffer belongs to the render GPU. Mapping it on
-	 * the virtual device would force the very CPU migration this driver exists
-	 * to avoid. Vblank/page-flip emulation does not access pixel memory. The
-	 * product path disables CRC and writeback for these pass-through buffers.
+	 * GET_FRAME passes the exporter's DMA-BUF through to userspace. Even an
+	 * explicitly linear GPU buffer can reside in VRAM and refuse CPU vmap.
+	 * Only map such imports when the CRTC can run a CPU reader. Writeback
+	 * and CRC can start after this plane was prepared, so check support,
+	 * rather than whether a writeback job is already active.
 	 */
 	vkms_state->frame_mapped = false;
-	/* Imported implicit storage may be tiled despite AddFB2's zero modifier. */
-	if (fb->modifier != DRM_FORMAT_MOD_LINEAR ||
-	    vkms_framebuffer_has_implicit_import(fb))
+	if (fb->modifier != DRM_FORMAT_MOD_LINEAR)
 		return 0;
+
+	if (vkms_framebuffer_is_imported(fb)) {
+		/* Plain AddFB2's zero modifier does not prove linear storage. */
+		if (!(fb->flags & DRM_MODE_FB_MODIFIERS))
+			return 0;
+		if (state->crtc && !state->crtc->funcs->set_crc_source &&
+		    !drm_crtc_to_vkms_output(state->crtc)->wb_connector.base.funcs)
+			return 0;
+	}
 
 	ret = drm_gem_fb_vmap(fb, shadow_plane_state->map,
 			      shadow_plane_state->data);

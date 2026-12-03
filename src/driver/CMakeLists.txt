@@ -59,6 +59,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_VIBESHINE_KWIN_GPU_BRIDGE AND
     if(VIBESHINE_ARCH_KWIN_BRIDGE_REFRESH OR CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
         target_compile_definitions(vibeshine_kwin_gpu PRIVATE VIBESHINE_KWIN_NATIVE_ALLOCATOR=1)
     endif()
+    if(VIBESHINE_ARCH_KWIN_BRIDGE_REFRESH)
+        target_compile_definitions(vibeshine_kwin_gpu PRIVATE VIBESHINE_KWIN_VERIFIED_RENDER_HOOK=1)
+    endif()
     find_path(LIBVIRTUALDISPLAY_KWIN_INCLUDE_DIR core/graphicsbufferallocator.h PATH_SUFFIXES kwin)
     find_library(LIBVIRTUALDISPLAY_KWIN_LIBRARY kwin)
 

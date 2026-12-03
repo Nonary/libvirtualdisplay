@@ -150,7 +150,7 @@ def validate_frame_export(driver_root: Path) -> None:
     """Exercise the actual export helper with kernel ownership APIs stubbed."""
     driver = (driver_root / "vkms_drv.c").read_text(encoding="utf-8")
     start = driver.index("static struct dma_buf *vkms_get_frame_dmabuf(")
-    end = driver.index("bool vkms_framebuffer_has_implicit_import(", start)
+    end = driver.index("bool vkms_framebuffer_is_imported(", start)
     helper = driver[start:end]
     source = r"""
 #include <assert.h>
@@ -233,13 +233,17 @@ int main(void) {
         subprocess.run([str(binary_path)], check=True)
 
 
-def validate_implicit_frame_layout(driver_root: Path) -> None:
-    """Exercise layout provenance for native, explicit and implicit PRIME frames."""
+def validate_frame_mapping(driver_root: Path) -> None:
+    """Run the production prepare/cleanup and layout paths against stubbed DRM APIs."""
     driver = (driver_root / "vkms_drv.c").read_text(encoding="utf-8")
-    start = driver.index("bool vkms_framebuffer_has_implicit_import(")
+    start = driver.index("bool vkms_framebuffer_is_imported(")
     end = driver.index("static int vkms_get_frame_ioctl(", start)
+    plane = (driver_root / "vkms_plane.c").read_text(encoding="utf-8")
+    prepare = plane.index("static int vkms_prepare_fb(")
+    cleanup_end = plane.index("static const struct drm_plane_helper_funcs", prepare)
     source = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -257,34 +261,101 @@ struct drm_framebuffer {
 static struct drm_gem_object *drm_gem_fb_get_obj(struct drm_framebuffer *fb, unsigned int plane) {
     return fb->obj[plane];
 }
-""" + driver[start:end] + r"""
+struct drm_crtc_funcs { void (*set_crc_source)(void); };
+struct drm_crtc { const struct drm_crtc_funcs *funcs; };
+struct vkms_output {
+    struct drm_crtc crtc;
+    struct { struct { const void *funcs; } base; } wb_connector;
+};
+#define drm_crtc_to_vkms_output(crtc) ((struct vkms_output *)(crtc))
+struct drm_plane { int unused; };
+struct drm_plane_state { struct drm_framebuffer *fb; struct drm_crtc *crtc; void *fence; };
+struct drm_shadow_plane_state { struct drm_plane_state base; void *map, *data; };
+struct vkms_plane_state { struct drm_shadow_plane_state base; bool presentation_content_update, frame_mapped; };
+#define to_vkms_plane_state(state) ((struct vkms_plane_state *)(state))
+#define to_drm_shadow_plane_state(state) ((struct drm_shadow_plane_state *)(state))
+static unsigned int maps, unmaps;
+static int fence_result, map_result;
+static void enable_crc(void) {}
+static int drm_gem_plane_helper_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state) {
+    state->fence = plane;
+    return fence_result;
+}
+static int drm_gem_fb_vmap(struct drm_framebuffer *fb, void *map, void *data) {
+    (void)fb; (void)map; (void)data;
+    ++maps;
+    return map_result;
+}
+static void drm_gem_fb_vunmap(struct drm_framebuffer *fb, void *map) {
+    (void)fb; (void)map;
+    ++unmaps;
+}
+""" + driver[start:end] + plane[prepare:cleanup_end] + r"""
+static void exercise_mapping(struct drm_framebuffer *fb, struct vkms_output *output, bool should_map) {
+    struct drm_plane plane = {0};
+    struct vkms_plane_state state = {.base.base = {.fb = fb, .crtc = &output->crtc}};
+    maps = 0;
+    unmaps = 0;
+    int expected = should_map ? map_result : 0;
+    assert(vkms_prepare_fb(&plane, &state.base.base) == expected);
+    assert(state.presentation_content_update);
+    assert(maps == (unsigned int)should_map);
+    assert(state.frame_mapped == (should_map && !map_result));
+    vkms_cleanup_fb(&plane, &state.base.base);
+    assert(unmaps == (unsigned int)(should_map && !map_result));
+    assert(!state.frame_mapped);
+}
+
 int main(void) {
+    struct drm_crtc_funcs funcs = {0};
+    struct vkms_output output = {.crtc.funcs = &funcs};
     struct drm_format_info format = {1};
     struct drm_gem_object native = {NULL};
     struct drm_gem_object imported = {&format};
     struct drm_framebuffer fb = {0, DRM_FORMAT_MOD_LINEAR, &format, {&native}};
     const u64 tiled = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, 2, 6, 0);
-    assert(!vkms_framebuffer_has_implicit_import(&fb));
+    assert(!vkms_framebuffer_is_imported(&fb));
     assert(vkms_framebuffer_modifier(&fb) == DRM_FORMAT_MOD_LINEAR);
+    exercise_mapping(&fb, &output, true);
     fb.obj[0] = &imported;
-    assert(vkms_framebuffer_has_implicit_import(&fb));
+    assert(vkms_framebuffer_is_imported(&fb));
     assert(vkms_framebuffer_modifier(&fb) == DRM_FORMAT_MOD_INVALID);
+    exercise_mapping(&fb, &output, false);
     fb.flags = DRM_MODE_FB_MODIFIERS;
-    assert(!vkms_framebuffer_has_implicit_import(&fb));
+    assert(vkms_framebuffer_is_imported(&fb));
     assert(vkms_framebuffer_modifier(&fb) == DRM_FORMAT_MOD_LINEAR);
+    map_result = -EOPNOTSUPP; /* linear VRAM which the exporter cannot vmap */
+    exercise_mapping(&fb, &output, false);
+    output.wb_connector.base.funcs = &output;
+    exercise_mapping(&fb, &output, true); /* propagate real writeback mapping failure */
+    map_result = 0;
+    exercise_mapping(&fb, &output, true);
+    output.wb_connector.base.funcs = NULL;
+    funcs.set_crc_source = enable_crc;
+    exercise_mapping(&fb, &output, true);
+    funcs.set_crc_source = NULL;
     fb.modifier = tiled;
-    assert(!vkms_framebuffer_has_implicit_import(&fb));
     assert(vkms_framebuffer_modifier(&fb) == tiled);
+    exercise_mapping(&fb, &output, false);
     fb.flags = 0;
     fb.modifier = DRM_FORMAT_MOD_LINEAR;
     fb.obj[0] = &native;
     fb.obj[1] = &imported;
     format.num_planes = 2;
-    assert(vkms_framebuffer_has_implicit_import(&fb));
+    assert(vkms_framebuffer_is_imported(&fb));
     assert(vkms_framebuffer_modifier(&fb) == DRM_FORMAT_MOD_INVALID);
+    fb.flags = DRM_MODE_FB_MODIFIERS;
+    exercise_mapping(&fb, &output, false);
     fb.obj[1] = &native;
-    assert(!vkms_framebuffer_has_implicit_import(&fb));
+    assert(!vkms_framebuffer_is_imported(&fb));
     assert(vkms_framebuffer_modifier(&fb) == DRM_FORMAT_MOD_LINEAR);
+    exercise_mapping(&fb, &output, true);
+    struct drm_plane plane = {0};
+    struct vkms_plane_state state = {.base.base = {.fb = &fb, .crtc = &output.crtc}};
+    fence_result = -EBUSY;
+    maps = 0;
+    assert(vkms_prepare_fb(&plane, &state.base.base) == -EBUSY);
+    assert(!state.presentation_content_update && !state.frame_mapped && maps == 0);
     return 0;
 }
 """
@@ -293,7 +364,7 @@ int main(void) {
         binary_path = Path(temporary_dir) / "frame-layout"
         source_path.write_text(source, encoding="utf-8")
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
              str(source_path), "-o", str(binary_path)], check=True,
         )
         subprocess.run([str(binary_path)], check=True)
@@ -993,7 +1064,7 @@ def main() -> int:
     validate_uapi_layout(driver_root)
     validate_requested_mode_policy(driver_root)
     validate_frame_export(driver_root)
-    validate_implicit_frame_layout(driver_root)
+    validate_frame_mapping(driver_root)
     validate_scanout_negotiation(driver_root)
     validate_vrr_schedule(driver_root)
     validate_vblank_timer_overlap(driver_root)

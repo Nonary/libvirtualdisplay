@@ -353,7 +353,7 @@ void vkms_crtc_release_presented_frame(struct vkms_output *output);
 u64 vkms_crtc_take_present_timestamp(struct vkms_output *output,
 				   struct drm_crtc_state *crtc_state);
 
-bool vkms_framebuffer_has_implicit_import(struct drm_framebuffer *fb);
+bool vkms_framebuffer_is_imported(struct drm_framebuffer *fb);
 u64 vkms_framebuffer_modifier(struct drm_framebuffer *fb);
 
 /**

@@ -312,12 +312,10 @@ static struct dma_buf *vkms_get_frame_dmabuf(struct drm_file *file_priv,
 	return dma_buf;
 }
 
-bool vkms_framebuffer_has_implicit_import(struct drm_framebuffer *fb)
+bool vkms_framebuffer_is_imported(struct drm_framebuffer *fb)
 {
 	unsigned int i;
 
-	if (fb->flags & DRM_MODE_FB_MODIFIERS)
-		return false;
 	for (i = 0; i < fb->format->num_planes; ++i) {
 		struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, i);
 
@@ -330,7 +328,7 @@ bool vkms_framebuffer_has_implicit_import(struct drm_framebuffer *fb)
 u64 vkms_framebuffer_modifier(struct drm_framebuffer *fb)
 {
 	/* Plain AddFB2's zero modifier does not describe imported storage. */
-	return vkms_framebuffer_has_implicit_import(fb) ?
+	return !(fb->flags & DRM_MODE_FB_MODIFIERS) && vkms_framebuffer_is_imported(fb) ?
 		DRM_FORMAT_MOD_INVALID : fb->modifier;
 }
 

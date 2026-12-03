@@ -16,6 +16,8 @@ struct gbm_device {
   int fd;
 };
 
+struct gbm_bo {};
+
 #include "../../linux/kwin_gpu_interposer.cpp"
 
 namespace {
@@ -75,6 +77,11 @@ namespace {
   int lookups;
   int last_node_fd;
   bool reject_render_gbm;
+  device_fixture *reject_scanout;
+  device_fixture *reject_gbm_device;
+  device_fixture *kms_unavailable;
+  bool reject_virtio_scanout = true;
+  int destroyed_probes;
   bool reject_render_type;
   bool legacy_allocator_symbol;
   bool native_allocator_symbol;
@@ -126,7 +133,8 @@ namespace {
   gbm_device *create_device(int fd) {
     require(fcntl(fd, F_GETFD) >= 0, "GBM received a closed fd");
     created_fds.push_back(fd);
-    if (reject_render_gbm && fd != virtual_device->fd) {
+    if ((reject_render_gbm && fd != virtual_device->fd) ||
+        (reject_gbm_device && reject_gbm_device->matches_fd(fd))) {
       errno = EIO;
       return nullptr;
     }
@@ -151,7 +159,17 @@ namespace {
     real_drm_get_devices2 = get_devices;
     real_drm_get_device2 = get_device;
     gpu_attachment_logged = false;
-    ambiguous_gpu_logged = false;
+    real_probe_bo_create = [](gbm_device *gpu, uint32_t width, uint32_t height, uint32_t format, uint32_t usage) -> gbm_bo * {
+      require(width && height && format == GBM_FORMAT_XRGB8888 && usage == (GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT),
+              "renderer probe omitted the scanout/render intent");
+      if ((reject_virtio_scanout && console_device->matches_fd(gpu->fd)) ||
+          (reject_scanout && reject_scanout->matches_fd(gpu->fd))) return nullptr;
+      return new gbm_bo;
+    };
+    real_probe_bo_destroy = [](gbm_bo *bo) { delete bo; ++destroyed_probes; };
+    reject_scanout = reject_gbm_device = kms_unavailable = nullptr;
+    reject_virtio_scanout = true;
+    destroyed_probes = 0;
     created_fds.clear();
     destroyed_fds.clear();
     enumerations = lookups = 0;
@@ -178,7 +196,7 @@ namespace {
   void require_routed(gbm_device *device, device_fixture &renderer) {
     auto *hardware = hardware_allocator(device);
     require(device && hardware && hardware->fd != virtual_device->fd && renderer.matches_fd(hardware->fd),
-      "virtual allocator did not use the selected NVIDIA render node");
+      "virtual allocator did not use the selected PCI render node");
     require((fcntl(hardware->fd, F_GETFD) & FD_CLOEXEC) != 0, "render fd can leak into children");
     const int render_fd = hardware->fd;
     const int kms_fd = owned_render_fds.at(device).kms;
@@ -216,6 +234,9 @@ extern "C" void drmFreeDevices(drmDevicePtr devices[], int count) {
     devices[i] = nullptr;
   }
 }
+extern "C" int drmIsKMS(int fd) {
+  return !kms_unavailable || !kms_unavailable->matches_fd(fd);
+}
 extern "C" int drmGetNodeTypeFromFd(int fd) {
   last_node_fd = fd;
   return reject_render_type ? DRM_NODE_PRIMARY : DRM_NODE_RENDER;
@@ -227,6 +248,8 @@ int main() {
     device_fixture virtio(DRM_BUS_PCI, 0x1af4, 3);
     device_fixture nvidia_one(DRM_BUS_PCI, 0x10de, 1);
     device_fixture nvidia_two(DRM_BUS_PCI, 0x10de, 2);
+    device_fixture intel(DRM_BUS_PCI, 0x8086, 0);
+    device_fixture amd(DRM_BUS_PCI, 0x1002, 4);
     device_fixture unrelated_faux(DRM_BUS_FAUX, 0, 0, "unrelated");
     virtual_device = &virtual_kms;
     console_device = &virtio;
@@ -266,7 +289,7 @@ int main() {
     });
     run("recognized legacy allocator retains NVIDIA routing", [&] {
       legacy_allocator_symbol = true;
-      configure_allocator_routing(lookup_allocator);
+      configure_allocator_routing(lookup_allocator, false);
       require(hooks_enabled, "legacy KWin lost its virtual rendering bridge");
       require_routed(gbm_create_device(virtual_kms.fd), nvidia_one);
     });
@@ -291,12 +314,57 @@ int main() {
       require(!hooks_enabled, "legacy compatibility symbol bypassed native allocator guard");
       require_fallback();
     });
+    run("legacy allocator with a modern renderer is ambiguous", [&] {
+      legacy_allocator_symbol = true;
+      configure_allocator_routing(lookup_allocator, true);
+      require(!hooks_enabled, "mixed legacy allocator and modern renderer activated routing");
+      require_fallback();
+    });
+#ifdef VIBESHINE_KWIN_VERIFIED_RENDER_HOOK
+    run("verified renderer survives a replaced allocator constructor", [&] {
+      configure_allocator_routing(lookup_allocator, true);
+      require(hooks_enabled && native_hooks_enabled, "verified renderer needs an unused constructor");
+      require_routed(gbm_create_device(virtual_kms.fd), nvidia_one);
+    });
+#endif
     run("unknown KWin allocator ABI preserves native allocation", [&] {
-      configure_allocator_routing(lookup_allocator);
+      configure_allocator_routing(lookup_allocator, false);
       require(!hooks_enabled, "unrecognized KWin ABI enabled allocator substitution");
       require_fallback();
     });
     run("single NVIDIA association works with an unrelated Virtio console", [&] {
+      require_routed(gbm_create_device(virtual_kms.fd), nvidia_one);
+    });
+    run("modern automatic routing probes non-NVIDIA hardware and preserves existing hybrids", [&] {
+      native_devices = {&virtual_kms, &amd, &intel};
+      require_routed(gbm_create_device(virtual_kms.fd), intel);
+      require(destroyed_probes == 1, "renderer probe did not release the private buffer");
+      reject_scanout = &intel;
+      require_routed(gbm_create_device(virtual_kms.fd), amd);
+      kms_unavailable = &amd;
+      require_fallback();
+      native_devices.push_back(&nvidia_one);
+      require_routed(gbm_create_device(virtual_kms.fd), nvidia_one);
+      reject_gbm_device = &nvidia_one;
+      reject_scanout = nullptr;
+      require_routed(gbm_create_device(virtual_kms.fd), intel);
+    });
+    run("exact non-NVIDIA override never switches on failure", [&] {
+      native_devices = {&virtual_kms, &amd, &intel, &nvidia_one};
+      setenv("VIBESHINE_KWIN_RENDER_PCI", "0000:04:00.0", 1);
+      require_routed(gbm_create_device(virtual_kms.fd), amd);
+      reject_scanout = &amd;
+      require_fallback();
+      native_hooks_enabled = false;
+      reject_scanout = nullptr;
+      require_fallback();
+    });
+    run("existing virtual allocations retain the same PCI renderer across hotplug", [&] {
+      native_devices = {&virtual_kms, &amd};
+      auto *first = gbm_create_device(virtual_kms.fd);
+      native_devices.push_back(&nvidia_one);
+      require_routed(gbm_create_device(virtual_kms.fd), amd);
+      require_routed(first, amd);
       require_routed(gbm_create_device(virtual_kms.fd), nvidia_one);
     });
     run("explicit PCI chooses one of two NVIDIA devices without changing seat metadata", [&] {
@@ -356,7 +424,7 @@ int main() {
     run("GBM creation failure closes the owned render fd and restores original path", [&] {
       reject_render_gbm = true;
       require_fallback();
-      require(created_fds.size() == 2, "failed renderer did not restore original GBM path");
+      require(created_fds.size() >= 2, "failed renderer did not restore original GBM path");
     });
     run("each virtual allocator owns its render fd until its own destruction", [&] {
       auto *first = gbm_create_device(virtual_kms.fd);
@@ -377,6 +445,20 @@ int main() {
       require_fallback();
     });
 #ifdef VIBESHINE_KWIN_NATIVE_ALLOCATOR
+    run("GPU manager reuses the exact live render fd through a topology change", [&] {
+      native_devices = {&virtual_kms, &amd};
+      auto *first = gbm_create_device(virtual_kms.fd);
+      native_devices.push_back(&nvidia_one);
+      int actual;
+      render_device_body = [&](const void *, drmDevicePtr candidate) -> void * {
+        require(candidate == &amd.record, "compatibility switched away from the live GBM renderer");
+        return &actual;
+      };
+      const int before = enumerations;
+      require(vibeshine_kwin_render_device(nullptr, &virtual_kms.record) == &actual &&
+              enumerations == before, "manager discarded its live PCI association");
+      require_routed(first, amd);
+    });
     run("native compatibility selects NVIDIA only for the managed virtual output", [&] {
       int manager, selected;
       render_device_body = [&](const void *actual, drmDevicePtr device) -> void * {
