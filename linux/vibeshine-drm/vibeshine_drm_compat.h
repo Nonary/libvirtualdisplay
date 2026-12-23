@@ -18,6 +18,17 @@
  */
 #define VIBESHINE_DRM_MIN_KERNEL_VERSION KERNEL_VERSION(6, 16, 0)
 
+/* Linux 7.4 replaced plane and CRTC reset callbacks with atomic state creation
+ * and renamed the shadow-plane initializer.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define VIBESHINE_DRM_HAS_PLANE_CREATE_STATE 1
+#define VIBESHINE_DRM_HAS_CRTC_CREATE_STATE 1
+#else
+#define VIBESHINE_DRM_HAS_PLANE_CREATE_STATE 0
+#define VIBESHINE_DRM_HAS_CRTC_CREATE_STATE 0
+#endif
+
 /* Keep the kernel's default PRIME import while overriding dumb allocation.
  * Linux 6.17 switched shmem imports to the no-map callback.
  */
