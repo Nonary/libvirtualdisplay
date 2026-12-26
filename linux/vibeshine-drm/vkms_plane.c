@@ -311,7 +311,7 @@ static int vkms_prepare_fb(struct drm_plane *plane,
 		if (!(fb->flags & DRM_MODE_FB_MODIFIERS))
 			return 0;
 		if (state->crtc && !state->crtc->funcs->set_crc_source &&
-		    !drm_crtc_to_vkms_output(state->crtc)->wb_connector.base.funcs)
+		    !vkms_wb_base(&drm_crtc_to_vkms_output(state->crtc)->wb_connector)->funcs)
 			return 0;
 	}
 

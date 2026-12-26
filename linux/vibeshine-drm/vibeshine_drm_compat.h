@@ -18,15 +18,14 @@
  */
 #define VIBESHINE_DRM_MIN_KERNEL_VERSION KERNEL_VERSION(6, 16, 0)
 
-/* Linux 7.4 replaced plane and CRTC reset callbacks with atomic state creation
- * and renamed the shadow-plane initializer.
- */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-#define VIBESHINE_DRM_HAS_PLANE_CREATE_STATE 1
-#define VIBESHINE_DRM_HAS_CRTC_CREATE_STATE 1
+/* The connector now owns its writeback data. Older kernels instead
+ * embedded the connector in a writeback wrapper. */
+#if VIBESHINE_DRM_HAS_CONNECTOR_WRITEBACK
+typedef struct drm_connector vkms_writeback_connector;
+#define vkms_wb_base(wb) (wb)
 #else
-#define VIBESHINE_DRM_HAS_PLANE_CREATE_STATE 0
-#define VIBESHINE_DRM_HAS_CRTC_CREATE_STATE 0
+typedef struct drm_writeback_connector vkms_writeback_connector;
+#define vkms_wb_base(wb) (&(wb)->base)
 #endif
 
 /* Keep the kernel's default PRIME import while overriding dumb allocation.

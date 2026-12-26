@@ -14,7 +14,6 @@ int vkms_output_init(struct vkms_device *vkmsdev)
 	struct vkms_config_encoder *encoder_cfg;
 	struct vkms_config_connector *connector_cfg;
 	int ret;
-	int writeback;
 
 	if (!vkms_config_is_valid(vkmsdev->config))
 		return -EINVAL;
@@ -42,9 +41,9 @@ int vkms_output_init(struct vkms_device *vkmsdev)
 
 		/* Initialize the writeback component */
 		if (vkms_config_crtc_get_writeback(crtc_cfg)) {
-			writeback = vkms_enable_writeback_connector(vkmsdev, crtc_cfg->crtc);
-			if (writeback)
-				DRM_ERROR("Failed to init writeback connector\n");
+			ret = vkms_enable_writeback_connector(vkmsdev, crtc_cfg->crtc);
+			if (ret)
+				return ret;
 		}
 	}
 
@@ -119,7 +118,38 @@ int vkms_output_init(struct vkms_device *vkmsdev)
 		}
 	}
 
+	/* Propagate allocation errors before registering the device. */
+#if VIBESHINE_DRM_HAS_INITIAL_STATE && VIBESHINE_DRM_HAS_PLANE_CREATE_STATE && \
+	VIBESHINE_DRM_HAS_CRTC_CREATE_STATE && VIBESHINE_DRM_HAS_CONNECTOR_CREATE_STATE
+	ret = drm_mode_config_create_initial_state(dev);
+	if (ret)
+		return ret;
+#else
 	drm_mode_config_reset(dev);
+	/* Legacy reset callbacks cannot report allocation failures. */
+	vkms_config_for_each_plane(vkmsdev->config, plane_cfg) {
+		if (!plane_cfg->plane->base.state)
+			return -ENOMEM;
+	}
+	vkms_config_for_each_crtc(vkmsdev->config, crtc_cfg) {
+		if (!crtc_cfg->crtc->crtc.state)
+			return -ENOMEM;
+		if (vkms_config_crtc_get_writeback(crtc_cfg) &&
+		    !vkms_wb_base(&crtc_cfg->crtc->wb_connector)->state)
+			return -ENOMEM;
+	}
+#endif
+	/* The max-bpc helper writes into connector->state. Attach it only
+	 * after initial allocation so a second reset cannot erase its defaults. */
+	vkms_config_for_each_connector(vkmsdev->config, connector_cfg) {
+		struct vkms_connector *connector = connector_cfg->connector;
+
+		if (!connector->base.state)
+			return -ENOMEM;
+		ret = drm_connector_attach_max_bpc_property(&connector->base, 8, 16);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }

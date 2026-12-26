@@ -22,7 +22,11 @@ static enum drm_connector_status vkms_connector_detect(struct drm_connector *con
 static const struct drm_connector_funcs vkms_connector_funcs = {
 	.detect = vkms_connector_detect,
 	.fill_modes = drm_helper_probe_single_connector_modes,
+#if VIBESHINE_DRM_HAS_CONNECTOR_CREATE_STATE
+	.atomic_create_state = drm_atomic_helper_connector_create_state,
+#else
 	.reset = drm_atomic_helper_connector_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 };
@@ -146,11 +150,6 @@ struct vkms_connector *vkms_connector_init(struct vkms_device *vkmsdev,
 	drm_connector_set_vrr_capable_property(&connector->base, true);
 #endif
 
-	/* The max-bpc helper initializes standardized atomic connector state. */
-	connector->base.funcs->reset(&connector->base);
-	ret = drm_connector_attach_max_bpc_property(&connector->base, 8, 16);
-	if (ret)
-		return ERR_PTR(ret);
 	drm_connector_attach_hdr_output_metadata_property(&connector->base);
 	ret = drm_mode_create_hdmi_colorspace_property(
 		&connector->base,

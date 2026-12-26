@@ -267,6 +267,7 @@ struct vkms_output {
     struct drm_crtc crtc;
     struct { struct { const void *funcs; } base; } wb_connector;
 };
+#define vkms_wb_base(wb) (&(wb)->base)
 #define drm_crtc_to_vkms_output(crtc) ((struct vkms_output *)(crtc))
 struct drm_plane { int unused; };
 struct drm_plane_state { struct drm_framebuffer *fb; struct drm_crtc *crtc; void *fence; };
@@ -806,8 +807,14 @@ def validate_source_contract(driver_root: Path) -> None:
     config_path = driver_root / "vkms_config.c"
     crtc_path = driver_root / "vkms_crtc.c"
     drv_path = driver_root / "vkms_drv.c"
+    output = (driver_root / "vkms_output.c").read_text(encoding="utf-8")
+    bpc = output.index("drm_connector_attach_max_bpc_property(&connector->base, 8, 16)")
+    for call in ("drm_mode_config_create_initial_state(dev)", "drm_mode_config_reset(dev)",
+                 "if (!connector->base.state)"):
+        require(output.index(call) < bpc, "max-bpc requires initialized connector state")
     compat = compat_path.read_text(encoding="utf-8")
     connector = connector_path.read_text(encoding="utf-8")
+    require("funcs->reset(" not in connector, "do not reset connector twice")
     mode_header = mode_header_path.read_text(encoding="utf-8")
     driver_header = driver_header_path.read_text(encoding="utf-8")
     plane = plane_path.read_text(encoding="utf-8")
@@ -853,7 +860,6 @@ def validate_source_contract(driver_root: Path) -> None:
         "#include \"vibeshine_drm_compat.h\"",
         "drm_connector_attach_vrr_capable_property(&connector->base)",
         "drm_connector_set_vrr_capable_property(&connector->base, true)",
-        "drm_connector_attach_max_bpc_property(&connector->base, 8, 16)",
         "drm_connector_attach_hdr_output_metadata_property(&connector->base)",
         "DRM_MODE_COLORIMETRY_BT2020_RGB",
         "DRM_MODE_COLORIMETRY_BT2020_YCC",
