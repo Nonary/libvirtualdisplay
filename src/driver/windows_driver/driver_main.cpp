@@ -3440,7 +3440,7 @@ namespace {
       }
     }
 
-    auto find_current_monitor_locked(const std::uint64_t display_id, const IDDCX_MONITOR monitor) {
+    std::map<std::uint64_t, MonitorRecord>::iterator find_current_monitor_locked(const std::uint64_t display_id, const IDDCX_MONITOR monitor) {
       const auto record = monitors_.find(display_id);
       if (record == monitors_.end() || record->second.monitor != monitor) {
         return monitors_.end();
