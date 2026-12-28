@@ -12,12 +12,16 @@ struct vibeshine_capture_state {
 	unsigned int readers;
 	unsigned int retiring;
 };
-static inline bool vibeshine_capture_acquire(struct vibeshine_capture_state *state, bool stopping)
+static inline bool vibeshine_capture_acquire_published(struct vibeshine_capture_state *state)
 {
-	if (stopping || state->retiring || state->readers >= VIBESHINE_CAPTURE_MAX_READERS)
+	if (state->readers >= VIBESHINE_CAPTURE_MAX_READERS)
 		return false;
 	state->readers++;
 	return true;
+}
+static inline bool vibeshine_capture_acquire(struct vibeshine_capture_state *state, bool stopping)
+{
+	return !stopping && !state->retiring && vibeshine_capture_acquire_published(state);
 }
 static inline bool vibeshine_capture_release(struct vibeshine_capture_state *state)
 {

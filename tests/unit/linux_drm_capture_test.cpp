@@ -4,6 +4,14 @@
 #include <mutex>
 #include <thread>
 #include <vibeshine_drm_capture.h>
+#include <vibeshine_drm_uapi.h>
+
+static_assert(sizeof(vibeshine_drm_frame) == 152);
+static_assert(sizeof(vibeshine_drm_wait_frame) == 168);
+static_assert(offsetof(vibeshine_drm_wait_frame, after_sequence) == 152);
+static_assert(offsetof(vibeshine_drm_wait_frame, timeout_ms) == 160);
+static_assert(offsetof(vibeshine_drm_wait_frame, connector_id) == 164);
+static_assert(DRM_VIBESHINE_WAIT_FRAME == 0x05 && VIBESHINE_DRM_WAIT_FRAME_ABI_VERSION == 3);
 
 TEST(LinuxCaptureLease, RetirementRejectsActiveReadersAndBlocksNewReaders) {
   vibeshine_capture_state state {};
@@ -64,6 +72,33 @@ TEST(LinuxCaptureLease, AsyncRetirementAllowsExistingReadersButBlocksNewOnes) {
   EXPECT_TRUE(vibeshine_capture_publish(&state));
   EXPECT_TRUE(vibeshine_capture_acquire(&state, false));
 }
+TEST(LinuxCaptureLease, PublicationCanLeaseBeforeTheNextQueuedReplacement) {
+  vibeshine_capture_state state {};
+  ASSERT_TRUE(vibeshine_capture_retire(&state, true));
+  ASSERT_TRUE(vibeshine_capture_retire(&state, true));
+  ASSERT_TRUE(vibeshine_capture_publish(&state));
+  EXPECT_EQ(state.retiring, 1u);
+  EXPECT_FALSE(vibeshine_capture_acquire(&state, false));
+  ASSERT_TRUE(vibeshine_capture_acquire_published(&state));
+  EXPECT_FALSE(vibeshine_capture_retire(&state, false));
+  EXPECT_EQ(state.readers, 1u);
+  EXPECT_TRUE(vibeshine_capture_release(&state));
+  EXPECT_TRUE(vibeshine_capture_publish(&state));
+  EXPECT_TRUE(vibeshine_capture_acquire(&state, false));
+  EXPECT_TRUE(vibeshine_capture_release(&state));
+}
+
+TEST(LinuxCaptureLease, PublicationAndOrdinaryLeasesShareTheReaderLimit) {
+  vibeshine_capture_state state {};
+  for (unsigned i = 0; i < VIBESHINE_CAPTURE_MAX_READERS; ++i)
+    ASSERT_TRUE(vibeshine_capture_acquire(&state, false));
+  EXPECT_FALSE(vibeshine_capture_acquire_published(&state));
+  ASSERT_TRUE(vibeshine_capture_release(&state));
+  EXPECT_TRUE(vibeshine_capture_acquire_published(&state));
+  EXPECT_FALSE(vibeshine_capture_acquire(&state, false));
+  EXPECT_EQ(state.readers, VIBESHINE_CAPTURE_MAX_READERS);
+}
+
 TEST(LinuxCaptureLease, ReadersAreBoundedAndStoppingRejectsNewWork) {
   vibeshine_capture_state state {};
   EXPECT_FALSE(vibeshine_capture_acquire(&state, true));

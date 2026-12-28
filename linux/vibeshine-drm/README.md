@@ -57,8 +57,24 @@ timestamp. Immediate/no-event commits retain their completion time; if a flip
 wait times out without a recorded event, publication time is the fallback.
 
 The response also reports when a newer atomic state has been submitted but is
-not presented yet. Capture waits until that pending count reaches zero before
-dequeueing a frame.
+not presented yet. Ordinary leased acquisition needs a gap between commits.
+At sustained refresh rates that gap can be too short for a userspace round trip.
+
+`DRM_VIBESHINE_WAIT_FRAME` (driver 1.6, frame ABI 3) combines the wait and
+lease. Pass the CRTC, its sole connector, the last consumed sequence and a
+timeout of up to 1000 ms. Zero the rest of the request. A registered waiter
+can claim a completed frame at publication even with another asynchronous
+commit queued. The next worker waits for the lease to be released. Release
+the DMA-BUFs and any importer references promptly to keep presentation moving.
+
+Only `READY | LEASED | FULL_VIEWPORT` returns descriptors and the same colour
+metadata as `GET_FRAME_COLOR`. This requires a completed flip with a single,
+untransformed primary plane covering the native viewport. A different active
+route returns `-ENOLINK`. Empty, unsupported and timed-out results carry no
+descriptors. To probe support without taking a lease, use a zero timeout and
+`after_sequence = UINT64_MAX`. A supporting driver returns `TIMEOUT`. As with
+other frame exports, callers need `CAP_SYS_ADMIN`. One blocking waiter per
+CRTC is allowed. Existing frame operations keep their original layouts.
 
 `DRM_VIBESHINE_GET_FRAME` pins and exports the newest completed primary-plane
 framebuffer together with its presentation sequence, monotonic timestamp,
@@ -191,3 +207,16 @@ the framebuffer, sequence and timestamp, using the completed atomic commit.
 PQ is reported only for an HDR type-1 PQ blob with BT.2020 RGB colourspace;
 unknown states remain unknown. `GET_FRAME` and `GET_FRAME_LEASED` remain ABI 1
 and keep their original reserved fields and behaviour.
+
+### Testing WAIT_FRAME on a disposable virtual card
+
+From the repository root, compile the probe with libdrm development headers.
+Run it as root inside a disposable guest with one idle, connected virtual
+output and no compositor. The test changes modes, queues page flips and
+disables the CRTC. Use the guest's virtual card path.
+
+```sh
+cc -Ilinux/vibeshine-drm tests/linux/test-wait-frame.c -o /tmp/test-wait-frame \
+    $(pkg-config --cflags --libs libdrm) -pthread
+/tmp/test-wait-frame --disposable-card /dev/dri/card0
+```

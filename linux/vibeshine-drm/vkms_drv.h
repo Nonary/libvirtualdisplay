@@ -215,6 +215,8 @@ struct vkms_crtc_state {
 	struct vibeshine_drm_present_timing present_timing;
 };
 
+struct vkms_frame_waiter;
+
 /**
  * struct vkms_output - Internal representation of all output components in VKMS
  *
@@ -270,6 +272,12 @@ struct vkms_output {
 	atomic_t pending_commits;
 	u64 present_timestamp_ns;
 	struct drm_framebuffer *present_fb;
+	bool present_active;
+	bool present_flip_done;
+	bool present_full_viewport;
+	bool present_primary_only;
+	u32 present_connector_mask;
+	struct vkms_frame_waiter *frame_waiter;
 	u32 present_color;
 	u64 present_hdr_metadata[4];
 	unsigned int present_waiters;
@@ -303,6 +311,8 @@ struct vkms_device {
 	struct mutex commit_lock;
 	struct mutex shutdown_lock;
 	bool accepting_commits;
+	/* Blocks capture grants while a synchronous commit may wait for its predecessors. */
+	bool capture_sync_commit;
 	/* Sealed before draining existing capture guards during teardown. */
 	bool capture_stopping;
 	bool unplugged;
@@ -356,6 +366,7 @@ int vkms_destroy(struct vkms_config *config);
 struct vkms_output *vkms_crtc_init(struct drm_device *dev,
 				   struct drm_plane *primary,
 				   struct drm_plane *cursor);
+void vkms_offer_next_frame(struct vkms_output *output, bool publishing);
 void vkms_crtc_release_presented_frame(struct vkms_output *output);
 u64 vkms_crtc_take_present_timestamp(struct vkms_output *output,
 				   struct drm_crtc_state *crtc_state);
