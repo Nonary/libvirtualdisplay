@@ -167,6 +167,22 @@ static void vkms_plane_destroy_state(struct drm_plane *plane,
 	kfree(vkms_state);
 }
 
+#if VIBESHINE_DRM_HAS_ATOMIC_CREATE_STATE
+static struct drm_plane_state *vkms_plane_create_state(struct drm_plane *plane)
+{
+	struct vkms_plane_state *vkms_state;
+
+	vkms_state = kzalloc_obj(*vkms_state);
+	if (!vkms_state) {
+		DRM_ERROR("Cannot allocate vkms_plane_state\n");
+		return ERR_PTR(-ENOMEM);
+	}
+
+	__drm_gem_shadow_plane_state_init(plane, &vkms_state->base);
+
+	return &vkms_state->base.base;
+}
+#else
 static void vkms_plane_reset(struct drm_plane *plane)
 {
 	struct vkms_plane_state *vkms_state;
@@ -184,11 +200,16 @@ static void vkms_plane_reset(struct drm_plane *plane)
 
 	__drm_gem_reset_shadow_plane(plane, &vkms_state->base);
 }
+#endif
 
 static const struct drm_plane_funcs vkms_plane_funcs = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
+#if VIBESHINE_DRM_HAS_ATOMIC_CREATE_STATE
+	.atomic_create_state = vkms_plane_create_state,
+#else
 	.reset			= vkms_plane_reset,
+#endif
 	.atomic_duplicate_state = vkms_plane_duplicate_state,
 	.atomic_destroy_state	= vkms_plane_destroy_state,
 	.format_mod_supported	= vkms_format_mod_supported,

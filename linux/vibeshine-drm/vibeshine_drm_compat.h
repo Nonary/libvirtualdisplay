@@ -61,4 +61,13 @@
 #define drm_atomic_commit drm_atomic_state
 #endif
 
+/* Linux 7.4 replaced the plane/crtc .reset callback and the __..._reset
+ * helpers with .atomic_create_state and the __..._state_init helpers.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+#define VIBESHINE_DRM_HAS_ATOMIC_CREATE_STATE 1
+#else
+#define VIBESHINE_DRM_HAS_ATOMIC_CREATE_STATE 0
+#endif
+
 #endif /* _VIBESHINE_DRM_COMPAT_H_ */
