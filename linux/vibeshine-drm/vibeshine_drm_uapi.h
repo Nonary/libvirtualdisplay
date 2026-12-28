@@ -11,6 +11,7 @@
 #define DRM_VIBESHINE_GET_PRESENT_TRACE 0x02
 #define DRM_VIBESHINE_GET_FRAME_LEASED 0x03
 #define DRM_VIBESHINE_GET_FRAME_COLOR 0x04
+#define DRM_VIBESHINE_WAIT_FRAME 0x05
 
 /* GET_FRAME_COLOR is a leased export with ABI version 2. reserved_u32 is
  * the colour interpretation below; reserved contains the 32-byte Linux
@@ -34,6 +35,11 @@
 #define VIBESHINE_DRM_FRAME_READY (1U << 0)
 #define VIBESHINE_DRM_FRAME_EMPTY (1U << 1)
 #define VIBESHINE_DRM_FRAME_LEASED (1U << 2)
+
+#define VIBESHINE_DRM_WAIT_FRAME_ABI_VERSION 3
+#define VIBESHINE_DRM_FRAME_FULL_VIEWPORT (1U << 3)
+#define VIBESHINE_DRM_FRAME_TIMEOUT (1U << 4)
+#define VIBESHINE_DRM_FRAME_UNSUPPORTED_VIEWPORT (1U << 5)
 
 #define VIBESHINE_DRM_TRACE_ABI_VERSION 1
 #define VIBESHINE_DRM_TRACE_MAX_EVENTS 64
@@ -156,6 +162,34 @@ struct vibeshine_drm_frame {
 	__s32 sync_file_fds[VIBESHINE_DRM_FRAME_MAX_PLANES];
 	__u32 reserved_u32;
 	__u64 reserved[4];
+};
+
+/**
+ * struct vibeshine_drm_wait_frame - lease a completed primary scanout
+ * @frame: input ABI version 3 and CRTC ID; output frame and colour fields
+ * @after_sequence: return only presentations with a greater sequence
+ * @timeout_ms: maximum interruptible wait (0 to 1000 ms)
+ * @connector_id: require this DRM connector as the completed CRTC's sole output
+ *
+ * All other input fields must be zero. READY | LEASED | FULL_VIEWPORT means
+ * the untransformed, uncropped primary framebuffer covers the completed
+ * sole connector's entire viewport at native size, with no other planes bound
+ * to the CRTC. EMPTY and UNSUPPORTED_VIEWPORT report a newer presentation without
+ * exporting storage. TIMEOUT reports the latest sequence and timestamp but
+ * no new result. All three outcomes return no layout or colour information
+ * and set all descriptors to -1. A zero-time query with @after_sequence set to
+ * U64_MAX probes the ABI and returns TIMEOUT without acquiring a lease.
+ *
+ * Only one blocking request may wait on a CRTC at a time. Additional blocking
+ * requests can return -EBUSY. The caller must have CAP_SYS_ADMIN. Stopping or
+ * unplugging the device cancels the wait with -ENODEV. An active CRTC with a
+ * completed route other than @connector_id returns -ENOLINK.
+ */
+struct vibeshine_drm_wait_frame {
+	struct vibeshine_drm_frame frame;
+	__u64 after_sequence;
+	__u32 timeout_ms;
+	__u32 connector_id;
 };
 
 #endif /* _UAPI_VIBESHINE_DRM_H_ */

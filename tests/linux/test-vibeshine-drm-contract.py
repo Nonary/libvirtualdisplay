@@ -237,7 +237,7 @@ def validate_implicit_frame_layout(driver_root: Path) -> None:
     """Exercise layout provenance for native, explicit and implicit PRIME frames."""
     driver = (driver_root / "vkms_drv.c").read_text(encoding="utf-8")
     start = driver.index("bool vkms_framebuffer_has_implicit_import(")
-    end = driver.index("static int vkms_get_frame(", start)
+    end = driver.index("static int vkms_export_frame(", start)
     source = r"""
 #include <assert.h>
 #include <stdbool.h>

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * A capture export owns a read lease on the current scanout. Atomic commit
- * admission closes acquisition before a later commit can replace scanout. A commit
- * waits until all exported objects and their importer references are gone;
- * synchronous commits are rejected while readers remain. This relies on the normal DRM producer rule:
+ * A capture export owns a read lease on the current scanout. Commit admission
+ * closes ordinary acquisition. A registered waiter can still claim a completed
+ * frame at publication, before the next asynchronous worker may replace it.
+ * Workers wait for all exported objects and importer references to disappear.
+ * Synchronous commits reject readers. This relies on the DRM producer rule:
  * do not modify a displayed buffer until its replacement has completed.
  */
 #include "vkms_capture.h"
@@ -47,6 +48,8 @@ static void vkms_capture_lease_release(struct kref *ref)
 		struct drm_device *dev = output->crtc.dev;
 		spin_lock_irqsave(&output->present_lock, flags);
 		WARN_ON_ONCE(!vibeshine_capture_release(&output->capture));
+		/* A waiter at the reader limit can now use a stationary scanout. */
+		vkms_offer_next_frame(output, false);
 		spin_unlock_irqrestore(&output->present_lock, flags);
 		wake_up_all(&output->capture_waitq);
 		drm_dev_put(dev);
